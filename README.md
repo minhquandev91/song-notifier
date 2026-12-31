@@ -2,54 +2,52 @@
 
 <img src="tools/icon1024.png" width="128" align="right" alt="icon">
 
-A tiny macOS menu bar app that pops up a notification whenever the song changes —
-in **any browser** (Edge, Chrome, Safari… e.g. YouTube, YouTube Music, Spotify Web),
-**Apple Music**, or **Spotify**.
+A lightweight macOS **menu bar display** for your Now Playing music — featuring live rolling song titles,
+custom animated **GIF / WebP / PNG** sprites (scalable up to `+40%` and multiplied up to `5x` clones),
+a now-playing control card with seek bar, and optional song-change notifications. Works with **any browser**
+(Edge, Chrome, Safari… e.g. YouTube, YouTube Music, Spotify Web), **Apple Music**, and **Spotify**.
 
 ```
-┌──────────────────────────────────────────┐
-│ 🎧 Song Notifier                     now │
-│ Với Anh Em Vẫn Là Cô Bé                  │
-│ KAI Hâm Nhạc                             │
-└──────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────┐
+│  [GIF ×1–5]  Với Anh Em Vẫn Là Cô Bé — KAI Hâm Nhạc   16:15 │
+└─────────────────────────────────────────────────────────────┘
 ```
 
-## How it works
+## Menu Bar Display
 
-- Reads the system **Now Playing** info (the same data shown in Control Center) via
-  [`media-control`](https://github.com/ungive/media-control), which is **bundled inside the app**: nothing else to install.
-  Apple restricts direct access to this on macOS 15.4+; `media-control` works around it.
-- If macOS retains a paused browser sound (for example, Google Calendar), checks the running Spotify app
-  every 2 seconds and uses its active track instead. Playback controls then target Spotify directly.
-  macOS may ask once for permission to control Spotify. An actively playing system source keeps priority.
-- Waits ~1 s after a change so late-arriving artist/album metadata lands in the same popup,
-  and notifies once per track title (pause/resume does not re-notify).
-- Shows the song rolling through the menu bar, custom animated **GIF / WebP / PNG** icons, or **both side by side**
-  (with no `♫` prefix). Click the menu bar item for a now-playing card: the player's artwork on the left (click it
-  to jump to the player); title, artist, a **seek bar**, and **⏮ ⏯ ⏭** icon buttons on the right (works for any
-  player), with a small soundwave that moves while music plays. Below it: **Show popups**, **Recently Played**,
-  **Recommendations**, **YouTube categories**, **Menu Bar GIF**, **Settings…**, and **Quit**.
-- **Menu bar GIF / WebP animations:** add one or more `.gif`, animated `.webp`, or `.png` files via
-  **Settings → Add…** or **Menu Bar GIF → Add GIF / WebP…** (saved in
-  `~/Library/Application Support/SongNotifier/menubar-gifs/`). Solid white outer backgrounds are stripped
-  automatically while preserving white details inside the artwork, and sliders let you scale the animation from
-  **100% to +40%** and multiply it into **1x–5x** side-by-side clones.
-- Click a popup to jump to the player: the app comes to the front, and in Edge/Chrome/Brave/Vivaldi/Safari
-  the tab playing the song is selected (macOS asks once to allow controlling the browser).
-- Keeps a **Recently Played** list in the menu: the last 10 songs, each with how many times it played.
-  The song's **link is stored with the row** (read from the browser tab while it plays), so picking a row goes
-  back to that song — the tab is selected if it is still open, and if it is not, the stored link is opened in
-  the same browser. **Clear Recently Played** empties the list; turn the whole thing off in Settings to keep
-  nothing.
+- **Animated GIF / WebP / PNG icons:** display custom animated (or static) icons right in your macOS menu bar.
+  Add one or more `.gif`, animated `.webp`, or `.png` files via **Settings → Add…** or
+  **Menu Bar GIF → Add GIF / WebP…** (saved in `~/Library/Application Support/SongNotifier/menubar-gifs/`).
+  Solid white outer backgrounds are stripped automatically while preserving white details inside the artwork.
+- **Size & clone sliders:** adjust **GIF size** (`100%` to `+40%`, up to full menu bar height at 2× Retina) and
+  **GIF clones** (`1x` to `5x` side by side) with live sliders in Settings or via **Menu Bar GIF → Size / Clones**.
+- **Rolling song title (alone or with GIF):** toggle **Show GIF in the menu bar** and
+  **Show song title in the menu bar** independently to show just your GIF, just the song title, or **both side by
+  side** (without the `♫` prefix). Long titles roll smoothly across a configurable width (`1x`, `0.8x`, or `0.5x`).
+- **Now-playing dropdown card:** click the menu bar item to open the player card — album artwork on the left
+  (click it to jump straight to the player or browser tab); title, artist, a live **seek bar** (drag to preview,
+  release to seek), **⏮ ⏯ ⏭** playback controls (works for any player), and an animated soundwave on the right.
+
+## More Features
+
+- **System-wide Now Playing + Spotify fallback:** reads macOS Now Playing via
+  [`media-control`](https://github.com/ungive/media-control), **bundled inside the app** (nothing else to install;
+  works on macOS 15.4+). If macOS retains a paused browser sound (such as Google Calendar), checks a running
+  Spotify app every 2 seconds and uses its active track instead, routing playback controls directly to Spotify
+  while keeping priority for any actively playing system source.
+- **Song-change popups (optional):** waits ~1 s after a track change so late-arriving artist/album metadata lands
+  in one notification (pause/resume does not re-notify). Click a popup to focus the player — and in
+  Edge/Chrome/Brave/Vivaldi/Safari, select the tab playing the song.
+- **Recently Played:** lists the last 10 songs with play counts and stores each browser tab's URL with the row,
+  so clicking a row focuses the open tab or reopens the stored link in the same browser.
 - **Recommendations:** pulls similar-artist tracks from your **Last.fm** recent listening (cached for 10 minutes)
-  and, when Spotify API credentials are configured, resolves direct Spotify track URIs so clicking a song opens
-  directly in the Spotify app (or Spotify Web if Spotify isn't installed).
-- A **seek bar** on the menu card shows the elapsed and remaining time and moves while the song plays.
-  Click or drag it to jump: the thumb follows your mouse, one seek is sent when you let go, and the thumb
-  stays where you clicked until the player catches up.
-- A **YouTube categories** submenu opens a YouTube search or feed (All, From same artist, Youth music, Rapping,
-  Related, For you, Recently uploaded) in your default browser. It is manual only; steering never uses it.
-- Runs as a background app (`LSUIElement`, no Dock icon).
+  and, when Spotify API credentials are configured, resolves direct Spotify track URIs to open in the Spotify app
+  (or Spotify Web).
+- **Repeat steering:** records lifetime play counts locally and can automatically skip previously played tracks
+  within the first 5 seconds of playback (never mid-song, 45 s cooldown; never touches YouTube history).
+- **YouTube categories:** manual submenu opening YouTube searches/feeds (All, From same artist, Youth music,
+  Rapping, Related, For you, Recently uploaded) in your default browser.
+- **Background-only app:** runs as `LSUIElement` (no Dock icon).
 
 ## Settings
 
