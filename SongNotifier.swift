@@ -1,5 +1,7 @@
 import AppKit
+import ImageIO
 import ServiceManagement
+import UniformTypeIdentifiers
 import UserNotifications
 
 // Shows a macOS notification whenever the "Now Playing" song changes (browsers, Apple Music, Spotify),
@@ -10,8 +12,9 @@ import UserNotifications
 let snapshotMode = CommandLine.arguments.contains("--snapshot")
 let historyTestMode = CommandLine.arguments.contains("--history-test")
 let focusTestMode = CommandLine.arguments.contains("--focus-test")
+let sourceTestMode = CommandLine.arguments.contains("--source-test")
 // The QA entry points have to run alongside the app, so they opt out of the single-instance guard.
-if !snapshotMode, !historyTestMode, !focusTestMode, let id = Bundle.main.bundleIdentifier,
+if !snapshotMode, !historyTestMode, !focusTestMode, !sourceTestMode, let id = Bundle.main.bundleIdentifier,
    NSRunningApplication.runningApplications(withBundleIdentifier: id).contains(where: { $0.processIdentifier != getpid() }) {
     exit(0)
 }
@@ -19,9 +22,308 @@ if !snapshotMode, !historyTestMode, !focusTestMode, let id = Bundle.main.bundleI
 // MARK: - Settings (UserDefaults; every flag defaults to on)
 
 enum Flag: String {
-    case showPopups, showInMenuBar, scrollTitle, recentList, steerListening
+    case showPopups, showInMenuBar, menuBarGifOnly, showMenuBarTitle, scrollTitle, recentList, steerListening
     var isOn: Bool { UserDefaults.standard.object(forKey: rawValue) as? Bool ?? true }
     func set(_ on: Bool) { UserDefaults.standard.set(on, forKey: rawValue) }
+}
+
+// MARK: - Menu bar GIF
+
+// Loads animated or static images (GIF, WebP, APNG, PNG) for the menu bar, strips exterior white
+// backgrounds via border flood-fill (preserving white regions inside the character), crops all
+// frames to a shared bounding box so animation stays steady, and pre-renders 2x Retina frames.
+enum MenuBarGif {
+    struct Frame {
+        let image: NSImage
+        let delay: TimeInterval
+    }
+
+    struct Entry: Equatable {
+        let id: String
+        let name: String
+        let url: URL
+        let isRemovable: Bool
+    }
+
+    static let supportedExtensions: Set<String> = ["gif", "webp", "png", "apng"]
+    static let selectedKey = "menuBarGifSelected"
+
+    static var userLibraryURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
+        return base.appendingPathComponent("SongNotifier/menubar-gifs", isDirectory: true)
+    }
+
+    static func bundledGifURL() -> URL? {
+        if let bundled = Bundle.main.url(forResource: "menubar", withExtension: "gif") {
+            return bundled
+        }
+        let local = URL(fileURLWithPath: "tools/menubar.gif")
+        return FileManager.default.fileExists(atPath: local.path) ? local : nil
+    }
+
+    static func availableEntries() -> [Entry] {
+        var entries: [Entry] = []
+        if let bundled = bundledGifURL() {
+            entries.append(Entry(id: "bundled:menubar.gif", name: "Default GIF", url: bundled, isRemovable: false))
+        }
+        let fm = FileManager.default
+        if let files = try? fm.contentsOfDirectory(at: userLibraryURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            let valid = files
+                .filter { supportedExtensions.contains($0.pathExtension.lowercased()) }
+                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            for file in valid {
+                entries.append(Entry(id: "user:\(file.lastPathComponent)", name: file.lastPathComponent, url: file, isRemovable: true))
+            }
+        }
+        return entries
+    }
+
+    static func selectedEntry(from entries: [Entry]) -> Entry? {
+        if let saved = UserDefaults.standard.string(forKey: selectedKey),
+           let match = entries.first(where: { $0.id == saved }) {
+            return match
+        }
+        return entries.first
+    }
+
+    static func setSelected(_ id: String?) {
+        UserDefaults.standard.set(id, forKey: selectedKey)
+    }
+
+    static func addFiles(_ urls: [URL]) -> [Entry] {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: userLibraryURL, withIntermediateDirectories: true)
+        var added: [Entry] = []
+        for src in urls {
+            guard !loadFrames(from: src).isEmpty else { continue }
+            let dest = userLibraryURL.appendingPathComponent(src.lastPathComponent)
+            if src.standardizedFileURL != dest.standardizedFileURL {
+                try? fm.removeItem(at: dest)
+                do {
+                    try fm.copyItem(at: src, to: dest)
+                } catch {
+                    print("Failed to copy menu bar animation \(src.lastPathComponent):", error)
+                    continue
+                }
+            }
+            added.append(Entry(id: "user:\(dest.lastPathComponent)", name: dest.lastPathComponent, url: dest, isRemovable: true))
+        }
+        return added
+    }
+
+    @discardableResult
+    static func remove(_ entry: Entry) -> Bool {
+        guard entry.isRemovable else { return false }
+        do {
+            try FileManager.default.removeItem(at: entry.url)
+            return true
+        } catch {
+            print("Failed to remove menu bar animation:", error)
+            return false
+        }
+    }
+
+    static func loadSelected(targetHeight: CGFloat = 22, clones: Int = 1) -> (entries: [Entry], selected: Entry?, frames: [Frame]) {
+        let count = max(1, min(5, clones))
+        let entries = availableEntries()
+        if let sel = selectedEntry(from: entries) {
+            let frames = loadFrames(from: sel.url, targetHeight: targetHeight, clones: count)
+            if !frames.isEmpty { return (entries, sel, frames) }
+        }
+        for entry in entries {
+            let frames = loadFrames(from: entry.url, targetHeight: targetHeight, clones: count)
+            if !frames.isEmpty {
+                setSelected(entry.id)
+                return (entries, entry, frames)
+            }
+        }
+        return (entries, nil, [])
+    }
+
+    private static func frameDelay(for props: [CFString: Any]?) -> TimeInterval {
+        let dicts: [(CFString, CFString, CFString)] = [
+            (kCGImagePropertyGIFDictionary, kCGImagePropertyGIFUnclampedDelayTime, kCGImagePropertyGIFDelayTime),
+            (kCGImagePropertyWebPDictionary, kCGImagePropertyWebPUnclampedDelayTime, kCGImagePropertyWebPDelayTime),
+            (kCGImagePropertyPNGDictionary, kCGImagePropertyAPNGUnclampedDelayTime, kCGImagePropertyAPNGDelayTime),
+            (kCGImagePropertyHEICSDictionary, kCGImagePropertyHEICSUnclampedDelayTime, kCGImagePropertyHEICSDelayTime),
+        ]
+        for (dictKey, unclampedKey, delayKey) in dicts {
+            if let d = props?[dictKey] as? [CFString: Any] {
+                let raw = (d[unclampedKey] as? Double) ?? (d[delayKey] as? Double)
+                if let raw, raw > 0 { return max(0.02, raw) }
+            }
+        }
+        return 0.1
+    }
+
+    private static var cachedSource: (url: URL, modDate: Date?, frames: [(cg: CGImage, delay: TimeInterval)])?
+
+    private static func loadCroppedSource(from url: URL) -> [(cg: CGImage, delay: TimeInterval)] {
+        let modDate = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
+        if let cached = cachedSource, cached.url == url, cached.modDate == modDate {
+            return cached.frames
+        }
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return [] }
+        let count = CGImageSourceGetCount(src)
+        guard count > 0 else { return [] }
+
+        var cleaned: [(cg: CGImage, delay: TimeInterval)] = []
+        var unionMinX = Int.max, unionMinY = Int.max, unionMaxX = -1, unionMaxY = -1
+
+        for i in 0..<count {
+            guard let raw = CGImageSourceCreateImageAtIndex(src, i, nil) else { continue }
+            let props = CGImageSourceCopyPropertiesAtIndex(src, i, nil) as? [CFString: Any]
+            let delay = frameDelay(for: props)
+
+            let (img, bounds) = stripExteriorWhite(raw)
+            cleaned.append((img, delay))
+            if let b = bounds {
+                unionMinX = min(unionMinX, b.minX)
+                unionMinY = min(unionMinY, b.minY)
+                unionMaxX = max(unionMaxX, b.maxX)
+                unionMaxY = max(unionMaxY, b.maxY)
+            }
+        }
+        guard !cleaned.isEmpty else { return [] }
+
+        let cropRect: CGRect? = unionMaxX >= unionMinX && unionMaxY >= unionMinY
+            ? CGRect(x: unionMinX, y: unionMinY, width: unionMaxX - unionMinX + 1, height: unionMaxY - unionMinY + 1)
+            : nil
+
+        let cropped: [(cg: CGImage, delay: TimeInterval)] = cleaned.compactMap { item in
+            let img = cropRect.flatMap { item.cg.cropping(to: $0) } ?? item.cg
+            guard img.width > 0, img.height > 0 else { return nil }
+            return (img, item.delay)
+        }
+        cachedSource = (url, modDate, cropped)
+        return cropped
+    }
+
+    static func loadFrames(from url: URL, targetHeight: CGFloat = 22, clones: Int = 1) -> [Frame] {
+        let croppedFrames = loadCroppedSource(from: url)
+        guard !croppedFrames.isEmpty else { return [] }
+        let repeatCount = max(1, min(5, clones))
+
+        return croppedFrames.compactMap { item in
+            let cropped = item.cg
+            let aspect = CGFloat(cropped.width) / CGFloat(cropped.height)
+            let singlePointW = max(1, (targetHeight * aspect).rounded())
+            let gapPt: CGFloat = repeatCount > 1 ? 2 : 0
+            let totalPointW = singlePointW * CGFloat(repeatCount) + gapPt * CGFloat(repeatCount - 1)
+            let scale: CGFloat = 2
+            let singlePxW = max(1, Int((singlePointW * scale).rounded()))
+            let gapPx = Int((gapPt * scale).rounded())
+            let totalPxW = singlePxW * repeatCount + gapPx * (repeatCount - 1)
+            let pxH = max(1, Int((targetHeight * scale).rounded()))
+            let cs = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(data: nil, width: totalPxW, height: pxH, bitsPerComponent: 8, bytesPerRow: totalPxW * 4,
+                                      space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            ctx.interpolationQuality = .high
+            for idx in 0..<repeatCount {
+                let x = idx * (singlePxW + gapPx)
+                ctx.draw(cropped, in: CGRect(x: x, y: 0, width: singlePxW, height: pxH))
+            }
+            guard let scaled = ctx.makeImage() else { return nil }
+            let image = NSImage(cgImage: scaled, size: NSSize(width: totalPointW, height: targetHeight))
+            image.isTemplate = false
+            return Frame(image: image, delay: item.delay)
+        }
+    }
+
+    private struct PixelBounds { let minX, minY, maxX, maxY: Int }
+
+    private static func stripExteriorWhite(_ img: CGImage) -> (CGImage, PixelBounds?) {
+        let w = img.width, h = img.height
+        var data = [UInt8](repeating: 0, count: w * h * 4)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(data: &data, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return (img, nil)
+        }
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        // Only strip white if the corners are opaque (skip if the GIF already has transparency).
+        let corners = [0, w - 1, (h - 1) * w, h * w - 1]
+        let hasAlphaCorners = corners.contains { data[$0 * 4 + 3] < 250 }
+
+        if !hasAlphaCorners {
+            func isBg(_ idx: Int) -> Bool {
+                let p = idx * 4
+                let r = Int(data[p]), g = Int(data[p + 1]), b = Int(data[p + 2])
+                let mn = min(r, min(g, b)), mx = max(r, max(g, b))
+                return mn >= 230 && (mx - mn) <= 22
+            }
+
+            var visited = [Bool](repeating: false, count: w * h)
+            var queue: [Int] = []
+            queue.reserveCapacity(w * h / 2)
+
+            func enqueue(_ x: Int, _ y: Int) {
+                let idx = y * w + x
+                if !visited[idx] && isBg(idx) {
+                    visited[idx] = true
+                    queue.append(idx)
+                }
+            }
+
+            // Seed from top, left, and right edges (skip bottom edge where character legs touch border).
+            for x in 0..<w { enqueue(x, 0) }
+            for y in 0..<h { enqueue(0, y); enqueue(w - 1, y) }
+
+            var head = 0
+            while head < queue.count {
+                let idx = queue[head]; head += 1
+                let x = idx % w, y = idx / w
+                if x > 0 { enqueue(x - 1, y) }
+                if x + 1 < w { enqueue(x + 1, y) }
+                if y > 0 { enqueue(x, y - 1) }
+                if y + 1 < h { enqueue(x, y + 1) }
+            }
+
+            for i in 0..<(w * h) where visited[i] {
+                let p = i * 4
+                data[p] = 0; data[p + 1] = 0; data[p + 2] = 0; data[p + 3] = 0
+            }
+
+            // Soften 1px light anti-aliased fringe next to removed background.
+            if w > 2 && h > 2 {
+                for y in 1..<(h - 1) {
+                    for x in 1..<(w - 1) {
+                        let idx = y * w + x
+                        guard !visited[idx] else { continue }
+                        if visited[idx - 1] || visited[idx + 1] || visited[idx - w] || visited[idx + w] {
+                            let p = idx * 4
+                            let r = Int(data[p]), g = Int(data[p + 1]), b = Int(data[p + 2])
+                            let mn = min(r, min(g, b))
+                            if mn > 200 {
+                                let alpha = max(0, min(255, (255 - mn) * 4))
+                                data[p] = UInt8(r * alpha / 255)
+                                data[p + 1] = UInt8(g * alpha / 255)
+                                data[p + 2] = UInt8(b * alpha / 255)
+                                data[p + 3] = UInt8(alpha)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        var minX = w, minY = h, maxX = -1, maxY = -1
+        for y in 0..<h {
+            for x in 0..<w {
+                if data[(y * w + x) * 4 + 3] > 10 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+        let bounds = maxX >= minX ? PixelBounds(minX: minX, minY: minY, maxX: maxX, maxY: maxY) : nil
+        let out = ctx.makeImage() ?? img
+        return (out, bounds)
+    }
 }
 
 // MARK: - Focusing the player
@@ -261,6 +563,26 @@ enum History {
 // build.sh bundles media-control into the app, so users never install it separately.
 let mediaControlURL = Bundle.main.resourceURL?.appendingPathComponent("media-control/bin/media-control")
 
+// Safari can retain the Now Playing slot after a short notification sound ends.
+// Only query an already-running Spotify; never launch a player to discover metadata.
+func readSpotifyPlayback() -> [String: Any]? {
+    guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.spotify.client").first else { return nil }
+    var error: NSDictionary?
+    let result = NSAppleScript(source: """
+        tell application id "com.spotify.client"
+          return {name of current track, artist of current track, album of current track, duration of current track, player position, player state is playing}
+        end tell
+        """)?.executeAndReturnError(&error)
+    guard error == nil, let result, result.numberOfItems == 6,
+          let title = result.atIndex(1)?.stringValue, !title.isEmpty else { return nil }
+    return ["title": title, "artist": result.atIndex(2)?.stringValue ?? "",
+            "album": result.atIndex(3)?.stringValue ?? "", "playing": result.atIndex(6)?.booleanValue ?? false,
+            "bundleIdentifier": "com.spotify.client", "processIdentifier": app.processIdentifier,
+            "duration": (result.atIndex(4)?.doubleValue ?? 0) / 1000,
+            "elapsedTime": result.atIndex(5)?.doubleValue ?? 0, "playbackRate": (result.atIndex(6)?.booleanValue == true ? 1 : 0),
+            "timestamp": ISO8601DateFormatter().string(from: Date())]
+}
+
 // MARK: - Soundwave
 
 // Five small equalizer bars (pink → violet, like the icon badge) that bounce while music plays
@@ -350,6 +672,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindo
     // Now Playing state is fed by `media-control stream` (brew install ungive/media-control/media-control),
     // which reports whatever macOS considers "now playing": browsers, Apple Music, Spotify, ...
     var state: [String: Any] = [:]
+    var systemState: [String: Any] = [:]
+    var sourceTimer: Timer?
+    var usingSpotifyFallback = false
+    var spotifySnapshot: () -> [String: Any]? = readSpotifyPlayback
     var lastTrack = ""
     var pending: DispatchWorkItem?
     var helper: Process?
@@ -385,25 +711,58 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindo
     let recommendMenu = NSMenu()
     let youtubeMenuItem = NSMenuItem(title: "YouTube categories", action: nil, keyEquivalent: "")
     let youtubeMenu = NSMenu()
+    let gifMenuItem = NSMenuItem(title: "Menu Bar GIF", action: nil, keyEquivalent: "")
+    let gifMenu = NSMenu()
     var lastRecommendationFetch: Date = .distantPast
     var cachedRecommendations: [(title: String, artist: String, spotifyUri: String?)] = []
     // Banner width = 28 characters of a monospaced font (so the rolling text doesn't jiggle the bar) times
     // the size chosen in Settings.
     static let sizes: [(label: String, scale: Double)] = [("1x", 1.0), ("0.8x", 0.8), ("0.5x", 0.5)]
+    static let gifSizes: [(label: String, scale: Double)] = [
+        ("100%", 1.0), ("+10%", 1.1), ("+20%", 1.2), ("+30%", 1.3), ("+40%", 1.4),
+    ]
+    static let gifCounts: [Int] = [1, 2, 3, 4, 5]
     var menuBarScale: Double {
         let v = UserDefaults.standard.double(forKey: "menuBarScale")
         return Controller.sizes.contains { $0.scale == v } ? v : 1.0
     }
+    var menuBarGifScale: Double {
+        let v = UserDefaults.standard.double(forKey: "menuBarGifScale")
+        return Controller.gifSizes.contains { $0.scale == v } ? v : 1.0
+    }
+    var menuBarGifCount: Int {
+        let v = UserDefaults.standard.integer(forKey: "menuBarGifCount")
+        return Controller.gifCounts.contains(v) ? v : 1
+    }
+    var menuBarGifHeight: CGFloat { (22.0 * menuBarGifScale).rounded() }
     var menuBarChars: Int { Int((28 * menuBarScale).rounded()) }
     var scrollOffset = 0
     var ticker: Timer?
     var progressTimer: Timer?
+    var menuBarGifEntries: [MenuBarGif.Entry] = []
+    var selectedMenuBarGif: MenuBarGif.Entry?
+    var menuBarGifFrames: [MenuBarGif.Frame] = []
+    var menuBarGifIndex = 0
+    var menuBarGifTimer: Timer?
+    var isMenuBarGifActive: Bool { Flag.showInMenuBar.isOn && Flag.menuBarGifOnly.isOn && !menuBarGifFrames.isEmpty }
+    var isMenuBarTitleActive: Bool { Flag.showInMenuBar.isOn && Flag.showMenuBarTitle.isOn }
 
     // settings window
     var window: NSWindow?
     var loginBox: NSButton?
     var loginNote: NSTextField?
+    var menubarBox: NSButton?
     var popupsBox: NSButton?
+    var gifOnlyBox: NSButton?
+    var menuBarTitleBox: NSButton?
+    var gifPopup: NSPopUpButton?
+    var gifAddButton: NSButton?
+    var gifRemoveButton: NSButton?
+    var gifSizeSlider: NSSlider?
+    var gifSizeValueLabel: NSTextField?
+    var gifCountSlider: NSSlider?
+    var gifCountValueLabel: NSTextField?
+    var scrollBox: NSButton?
     var settingsStack: NSStackView?
     var sizeControl: NSSegmentedControl?
     var spotifyClientIdField: NSTextField?
@@ -432,6 +791,53 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindo
             focusTest()         // navigation QA: is the browser tab playing the song found?
             exit(0)
         }
+        if sourceTestMode {
+            var failures = 0
+            func check(_ ok: Bool, _ label: String) {
+                print("\(ok ? "ok  " : "FAIL") \(label)")
+                if !ok { failures += 1 }
+            }
+            spotifySnapshot = { ["playing": true, "title": "Spotify song", "artist": "Artist",
+                                  "bundleIdentifier": "com.spotify.client"] }
+            handle(line: #"{"diff":false,"payload":{"playing":false,"title":"Google Calendar","bundleIdentifier":"com.apple.WebKit.GPU","parentApplicationBundleIdentifier":"com.apple.Safari"}}"#)
+            check(state["title"] as? String == "Spotify song" && isPlaying,
+                  "active Spotify replaces paused Calendar through stream ingestion")
+            check(spotifyCommand("next-track") == "next track" && spotifyCommand("toggle-play-pause") == "playpause"
+                  && spotifyCommand("previous-track") == "previous track"
+                  && spotifyCommand("seek", argument: 12.5) == "set player position to 12.5",
+                  "fallback playback controls target Spotify, not Safari")
+            handle(line: #"{"diff":true,"payload":{"elapsedTime":2}}"#)
+            check(state["title"] as? String == "Spotify song", "Calendar diffs do not contaminate Spotify metadata")
+            spotifySnapshot = { ["playing": false, "title": "Spotify song", "bundleIdentifier": "com.spotify.client"] }
+            refreshPlaybackSource()
+            check(state["title"] as? String == "Spotify song" && !isPlaying && usingSpotifyFallback,
+                  "paused fallback stays on Spotify so resume still targets Spotify")
+            spotifySnapshot = { nil }
+            refreshPlaybackSource()
+            check(state["title"] as? String == "Google Calendar" && !usingSpotifyFallback,
+                  "unavailable Spotify falls back safely to system metadata")
+            spotifySnapshot = { ["playing": true, "title": "Spotify song", "bundleIdentifier": "com.spotify.client"] }
+            handle(line: #"{"diff":true,"payload":{"playing":true,"title":"Browser music"}}"#)
+            check(state["title"] as? String == "Browser music" && state["bundleIdentifier"] as? String == "com.apple.Safari"
+                  && spotifyCommand("next-track") == nil, "active system player retains priority and Safari parent identity")
+            if CommandLine.arguments.contains("--live") {
+                spotifySnapshot = readSpotifyPlayback
+                if let live = nowPlaying(), let data = try? JSONSerialization.data(withJSONObject: ["diff": false, "payload": live]) {
+                    handle(line: String(decoding: data, as: UTF8.self))
+                    print("live selected: \(songLine) [\(state["bundleIdentifier"] as? String ?? "none")] playing=\(isPlaying) fallback=\(usingSpotifyFallback)")
+                    if let spotify = readSpotifyPlayback() {
+                        print("live Spotify: \(spotify["title"] as? String ?? "none") playing=\(spotify["playing"] as? Bool == true)")
+                        check(spotify["bundleIdentifier"] as? String == "com.spotify.client"
+                              && !(spotify["title"] as? String ?? "").isEmpty, "live app can read Spotify via Automation")
+                        if spotify["playing"] as? Bool == true {
+                            check(isPlaying && state["bundleIdentifier"] as? String == "com.spotify.client", "active Spotify selected live")
+                        } else { print("note Spotify is paused; active fallback covered by deterministic regression above") }
+                    } else { check(false, "live app can read Spotify via Automation") }
+                } else { check(false, "live system metadata available") }
+            }
+            pending?.cancel()
+            exit(failures == 0 ? 0 : 1)
+        }
         un.delegate = self
         un.requestAuthorization(options: [.alert]) { granted, err in
             print("notification permission granted:", granted, err?.localizedDescription ?? "")
@@ -452,12 +858,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindo
         mainMenu.addItem(editMenuItem)
         NSApp.mainMenu = mainMenu
 
+        reloadMenuBarGif()
         statusMenu = makeStatusMenu()
         statusItem.menu = statusMenu
         statusItem.button?.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
         ticker = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
-            self?.scrollOffset += 1
-            self?.refreshMenuBar()
+            guard let self, self.isMenuBarTitleActive, Flag.scrollTitle.isOn, self.isPlaying else { return }
+            self.scrollOffset += 1
+            self.refreshMenuBar()
         }
         progressTimer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             self?.refreshPlaybackProgress()
@@ -473,6 +881,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindo
         sigtermSource = term
 
         startStream()
+        sourceTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            self?.refreshPlaybackSource()
+        }
 
         // first run: let the user pick settings (e.g. Launch at login) instead of silently doing things
         if !UserDefaults.standard.bool(forKey: "configured") {
@@ -549,14 +960,32 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindo
     func handle(line: String) {
         guard let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
               let payload = obj["payload"] as? [String: Any] else { return }
-        let titleBefore = state["title"] as? String
         if (obj["diff"] as? Bool) == true {
-            for (k, v) in payload { if v is NSNull { state[k] = nil } else { state[k] = v } }
+            for (k, v) in payload { if v is NSNull { systemState[k] = nil } else { systemState[k] = v } }
         } else {
-            state = payload
+            systemState = payload
         }
-        updateArtwork(payload: payload, isDiff: (obj["diff"] as? Bool) == true, titleChanged: titleBefore != state["title"] as? String)
-        scrollOffset = 0
+        refreshPlaybackSource()
+    }
+
+    func refreshPlaybackSource() {
+        let oldTitle = state["title"] as? String
+        let oldBundle = state["bundleIdentifier"] as? String
+        let wasSpotifyFallback = usingSpotifyFallback
+        usingSpotifyFallback = false
+        if systemState["playing"] as? Bool != true,
+           let spotify = spotifySnapshot(), (spotify["playing"] as? Bool == true || wasSpotifyFallback) {
+            state = spotify
+            usingSpotifyFallback = true
+        } else {
+            state = systemState
+            if let parent = state["parentApplicationBundleIdentifier"] as? String {
+                state["bundleIdentifier"] = parent
+            }
+        }
+        let changed = oldTitle != state["title"] as? String || oldBundle != state["bundleIdentifier"] as? String
+        updateArtwork(payload: state, isDiff: false, titleChanged: changed)
+        if changed { scrollOffset = 0 }
         refreshMenuBar()
         scheduleNotify()
     }
@@ -609,7 +1038,26 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindo
 
     // MARK: music controls (media-control talks to whatever app owns Now Playing)
 
+    func spotifyCommand(_ command: String, argument: Double? = nil) -> String? {
+        guard usingSpotifyFallback else { return nil }
+        switch command {
+        case "next-track": return "next track"
+        case "previous-track": return "previous track"
+        case "toggle-play-pause": return "playpause"
+        case "seek": return argument.map { "set player position to \(max(0, $0))" }
+        default: return nil
+        }
+    }
+
+    func runSpotifyCommand(_ script: String) {
+        var error: NSDictionary?
+        NSAppleScript(source: "tell application id \"com.spotify.client\" to \(script)")?.executeAndReturnError(&error)
+        if let error { print("Spotify control failed:", error) }
+        refreshPlaybackSource()
+    }
+
     func control(_ command: String) {
+        if let script = spotifyCommand(command) { runSpotifyCommand(script); return }
         guard let tool = mediaControlURL else { return }
         let p = Process()
         p.executableURL = tool
@@ -733,6 +1181,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindo
     }
 
     func control(_ command: String, argument: Double) {
+        if let script = spotifyCommand(command, argument: argument) { runSpotifyCommand(script); return }
         guard let tool = mediaControlURL else { return }
         let p = Process()
         p.executableURL = tool
@@ -775,6 +1224,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindo
         youtubeMenuItem.submenu = youtubeMenu
         youtubeMenu.delegate = self
         menu.addItem(youtubeMenuItem)
+        gifMenuItem.submenu = gifMenu
+        gifMenu.delegate = self
+        menu.addItem(gifMenuItem)
         menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
         menu.addItem(withTitle: "Quit Song Notifier", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         return menu
@@ -806,7 +1258,73 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindo
             buildRecommendationsMenu()
         } else if menu === youtubeMenu {
             buildYouTubeCategoriesMenu()
+        } else if menu === gifMenu {
+            buildGifMenu()
         }
+    }
+
+    func buildGifMenu() {
+        gifMenu.removeAllItems()
+        menuBarGifEntries = MenuBarGif.availableEntries()
+        if menuBarGifEntries.isEmpty {
+            let empty = NSMenuItem(title: "No GIFs added yet", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            gifMenu.addItem(empty)
+        } else {
+            for entry in menuBarGifEntries {
+                let item = NSMenuItem(title: entry.name, action: #selector(selectGifFromMenu(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = entry.id
+                item.state = (Flag.menuBarGifOnly.isOn && selectedMenuBarGif?.id == entry.id) ? .on : .off
+                gifMenu.addItem(item)
+            }
+        }
+        gifMenu.addItem(.separator())
+        let sizeItem = NSMenuItem(title: "Size", action: nil, keyEquivalent: "")
+        let sizeSubmenu = NSMenu()
+        for preset in Controller.gifSizes {
+            let item = NSMenuItem(title: preset.label, action: #selector(selectGifSizeFromMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = preset.scale
+            item.state = preset.scale == menuBarGifScale ? .on : .off
+            sizeSubmenu.addItem(item)
+        }
+        sizeItem.submenu = sizeSubmenu
+        gifMenu.addItem(sizeItem)
+        let clonesItem = NSMenuItem(title: "Clones", action: nil, keyEquivalent: "")
+        let clonesSubmenu = NSMenu()
+        for count in Controller.gifCounts {
+            let item = NSMenuItem(title: "\(count)x", action: #selector(selectGifCountFromMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = count
+            item.state = count == menuBarGifCount ? .on : .off
+            clonesSubmenu.addItem(item)
+        }
+        clonesItem.submenu = clonesSubmenu
+        gifMenu.addItem(clonesItem)
+        gifMenu.addItem(.separator())
+        let add = NSMenuItem(title: "Add GIF / WebP…", action: #selector(addMenuBarGif), keyEquivalent: "")
+        add.target = self
+        gifMenu.addItem(add)
+    }
+
+    @objc func selectGifFromMenu(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        Flag.showInMenuBar.set(true)
+        Flag.menuBarGifOnly.set(true)
+        reloadMenuBarGif(selecting: id)
+    }
+
+    @objc func selectGifSizeFromMenu(_ sender: NSMenuItem) {
+        guard let scale = sender.representedObject as? Double else { return }
+        UserDefaults.standard.set(scale, forKey: "menuBarGifScale")
+        reloadMenuBarGif()
+    }
+
+    @objc func selectGifCountFromMenu(_ sender: NSMenuItem) {
+        guard let count = sender.representedObject as? Int else { return }
+        UserDefaults.standard.set(count, forKey: "menuBarGifCount")
+        reloadMenuBarGif()
     }
 
     func buildYouTubeCategoriesMenu() {
@@ -1227,6 +1745,50 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindo
         remainingLabel?.stringValue = "-\(formatTime(max(duration - shown, 0)))"
     }
 
+    func reloadMenuBarGif(selecting id: String? = nil) {
+        if let id { MenuBarGif.setSelected(id) }
+        menuBarGifTimer?.invalidate()
+        menuBarGifTimer = nil
+        menuBarGifIndex = 0
+        let loaded = MenuBarGif.loadSelected(targetHeight: menuBarGifHeight, clones: menuBarGifCount)
+        menuBarGifEntries = loaded.entries
+        selectedMenuBarGif = loaded.selected
+        menuBarGifFrames = loaded.frames
+        syncMenuBarControls()
+        refreshMenuBar()
+    }
+
+    func syncMenuBarGifTimer() {
+        guard isMenuBarGifActive, menuBarGifFrames.count > 1 else {
+            menuBarGifTimer?.invalidate()
+            menuBarGifTimer = nil
+            return
+        }
+        guard menuBarGifTimer == nil else { return }
+        scheduleNextMenuBarGifFrame()
+    }
+
+    func scheduleNextMenuBarGifFrame() {
+        guard isMenuBarGifActive, menuBarGifFrames.count > 1 else {
+            menuBarGifTimer?.invalidate()
+            menuBarGifTimer = nil
+            return
+        }
+        let delay = menuBarGifFrames[menuBarGifIndex % menuBarGifFrames.count].delay
+        let t = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self, self.isMenuBarGifActive, self.menuBarGifFrames.count > 1 else {
+                self?.menuBarGifTimer = nil
+                return
+            }
+            self.menuBarGifIndex = (self.menuBarGifIndex + 1) % self.menuBarGifFrames.count
+            self.statusItem.button?.image = self.menuBarGifFrames[self.menuBarGifIndex].image
+            self.menuBarGifTimer = nil
+            self.scheduleNextMenuBarGifFrame()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        menuBarGifTimer = t
+    }
+
     func refreshMenuBar() {
         statusItem.isVisible = Flag.showInMenuBar.isOn
         recentMenuItem.isHidden = !Flag.recentList.isOn
@@ -1240,21 +1802,42 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindo
         playPauseButton?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Play / Pause")
         waveView.isActive = isPlaying
         refreshPlaybackProgress()
-        guard statusItem.isVisible, let button = statusItem.button else { return }
-
-        guard !line.isEmpty else { button.title = "♫"; return }
-        let chars = Array(line)
-        var shown: [Character]
-        if chars.count <= menuBarChars {
-            shown = chars
-        } else if Flag.scrollTitle.isOn && isPlaying {
-            let loop = chars + Array("   •   ")
-            shown = (0..<menuBarChars).map { loop[(scrollOffset + $0) % loop.count] }
-        } else {
-            shown = Array(chars.prefix(menuBarChars - 1)) + ["…"]
+        guard statusItem.isVisible, let button = statusItem.button else {
+            syncMenuBarGifTimer()
+            return
         }
-        shown += Array(repeating: " ", count: max(0, menuBarChars - shown.count))
-        button.title = "♫ " + String(shown)
+
+        let showGif = isMenuBarGifActive
+        let showTitle = isMenuBarTitleActive && !line.isEmpty
+        if showGif {
+            button.image = menuBarGifFrames[menuBarGifIndex % menuBarGifFrames.count].image
+            syncMenuBarGifTimer()
+        } else {
+            syncMenuBarGifTimer()
+            button.image = nil
+        }
+
+        if showTitle {
+            let chars = Array(line)
+            var shown: [Character]
+            if chars.count <= menuBarChars {
+                shown = chars
+            } else if Flag.scrollTitle.isOn && isPlaying {
+                let loop = chars + Array("   •   ")
+                shown = (0..<menuBarChars).map { loop[(scrollOffset + $0) % loop.count] }
+            } else {
+                shown = Array(chars.prefix(menuBarChars - 1)) + ["…"]
+            }
+            shown += Array(repeating: " ", count: max(0, menuBarChars - shown.count))
+            button.imagePosition = showGif ? .imageLeft : .noImage
+            button.title = showGif ? "\u{2009}" + String(shown) : String(shown)
+        } else if showGif {
+            button.imagePosition = .imageOnly
+            button.title = ""
+        } else {
+            button.imagePosition = .noImage
+            button.title = "♫"
+        }
     }
 
     // MARK: settings window
@@ -1262,6 +1845,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindo
     @objc func showSettings() {
         if window == nil { buildWindow() }
         syncLoginBox()
+        syncMenuBarControls()
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(nil)  // no focus ring on the first checkbox when the window opens
@@ -1281,18 +1865,26 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindo
 
     func buildWindow() {
         let login = checkbox("Launch at login", #selector(toggleLogin(_:)))
-        let menubar = checkbox("Show the song in the menu bar", #selector(toggleMenuBar(_:)))
+        let menubar = checkbox("Show in the menu bar", #selector(toggleMenuBar(_:)))
+        let gifOnly = checkbox("Show GIF in the menu bar", #selector(toggleMenuBarGifOnly(_:)))
+        let showTitle = checkbox("Show song title in the menu bar", #selector(toggleMenuBarTitle(_:)))
         let scroll = checkbox("Roll long titles across the menu bar", #selector(toggleScroll(_:)))
         let popups = checkbox("Show a popup when the song changes", #selector(togglePopups(_:)))
         let recent = checkbox("Keep a list of recently played songs", #selector(toggleRecent(_:)))
         let steer = checkbox("Steer away from repeated songs automatically", #selector(toggleSteering(_:)))
         menubar.state = Flag.showInMenuBar.isOn ? .on : .off
+        gifOnly.state = Flag.menuBarGifOnly.isOn ? .on : .off
+        showTitle.state = Flag.showMenuBarTitle.isOn ? .on : .off
         scroll.state = Flag.scrollTitle.isOn ? .on : .off
         popups.state = Flag.showPopups.isOn ? .on : .off
         recent.state = Flag.recentList.isOn ? .on : .off
         steer.state = Flag.steerListening.isOn ? .on : .off
+        menubarBox = menubar
         popupsBox = popups
         loginBox = login
+        gifOnlyBox = gifOnly
+        menuBarTitleBox = showTitle
+        scrollBox = scroll
 
         let note = NSTextField(wrappingLabelWithString: "")
         note.font = .systemFont(ofSize: 11)
@@ -1368,20 +1960,86 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindo
         spotifyStack.alignment = .leading
         spotifyStack.spacing = 6
         
+        // menu bar GIF selector (indented to line up with checkbox titles)
+        let gifPop = NSPopUpButton(frame: .zero, pullsDown: false)
+        gifPop.target = self
+        gifPop.action = #selector(gifSelectionChanged(_:))
+        gifPop.widthAnchor.constraint(equalToConstant: 155).isActive = true
+        gifPopup = gifPop
+
+        let addGifBtn = NSButton(title: "Add…", target: self, action: #selector(addMenuBarGif))
+        addGifBtn.bezelStyle = .rounded
+        gifAddButton = addGifBtn
+
+        let removeGifBtn = NSButton(title: "Remove", target: self, action: #selector(removeMenuBarGif))
+        removeGifBtn.bezelStyle = .rounded
+        gifRemoveButton = removeGifBtn
+
+        let gifRow = NSStackView(views: [gifPop, addGifBtn, removeGifBtn])
+        gifRow.orientation = .horizontal
+        gifRow.alignment = .centerY
+        gifRow.spacing = 6
+        gifRow.edgeInsets = NSEdgeInsets(top: 0, left: 21, bottom: 0, right: 0)
+
+        let gifSizeTitle = NSTextField(labelWithString: "GIF size")
+        gifSizeTitle.widthAnchor.constraint(equalToConstant: 66).isActive = true
+        let gifSizeIdx = Controller.gifSizes.firstIndex { $0.scale == menuBarGifScale } ?? 0
+        let gifSize = NSSlider(value: Double(gifSizeIdx), minValue: 0, maxValue: Double(Controller.gifSizes.count - 1),
+                               target: self, action: #selector(gifSizeChanged(_:)))
+        gifSize.controlSize = .small
+        gifSize.isContinuous = true
+        gifSize.numberOfTickMarks = Controller.gifSizes.count
+        gifSize.allowsTickMarkValuesOnly = true
+        gifSize.widthAnchor.constraint(equalToConstant: 160).isActive = true
+        gifSizeSlider = gifSize
+        let gifSizeVal = NSTextField(labelWithString: Controller.gifSizes[gifSizeIdx].label)
+        gifSizeVal.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        gifSizeVal.textColor = .secondaryLabelColor
+        gifSizeVal.alignment = .right
+        gifSizeVal.widthAnchor.constraint(equalToConstant: 40).isActive = true
+        gifSizeValueLabel = gifSizeVal
+        let gifSizeRow = NSStackView(views: [gifSizeTitle, gifSize, gifSizeVal])
+        gifSizeRow.orientation = .horizontal
+        gifSizeRow.alignment = .centerY
+        gifSizeRow.spacing = 8
+        gifSizeRow.edgeInsets = NSEdgeInsets(top: 0, left: 21, bottom: 0, right: 0)
+
+        let gifCountTitle = NSTextField(labelWithString: "GIF clones")
+        gifCountTitle.widthAnchor.constraint(equalToConstant: 66).isActive = true
+        let gifCount = NSSlider(value: Double(menuBarGifCount), minValue: 1, maxValue: Double(Controller.gifCounts.last ?? 5),
+                                target: self, action: #selector(gifCountChanged(_:)))
+        gifCount.controlSize = .small
+        gifCount.isContinuous = true
+        gifCount.numberOfTickMarks = Controller.gifCounts.count
+        gifCount.allowsTickMarkValuesOnly = true
+        gifCount.widthAnchor.constraint(equalToConstant: 160).isActive = true
+        gifCountSlider = gifCount
+        let gifCountVal = NSTextField(labelWithString: "\(menuBarGifCount)x")
+        gifCountVal.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        gifCountVal.textColor = .secondaryLabelColor
+        gifCountVal.alignment = .right
+        gifCountVal.widthAnchor.constraint(equalToConstant: 40).isActive = true
+        gifCountValueLabel = gifCountVal
+        let gifCountRow = NSStackView(views: [gifCountTitle, gifCount, gifCountVal])
+        gifCountRow.orientation = .horizontal
+        gifCountRow.alignment = .centerY
+        gifCountRow.spacing = 8
+        gifCountRow.edgeInsets = NSEdgeInsets(top: 0, left: 21, bottom: 0, right: 0)
+
         // menu bar size presets, indented to line up with the checkbox titles above
         let sizeTitle = NSTextField(labelWithString: "Menu bar size")
         let size = NSSegmentedControl(labels: Controller.sizes.map { $0.label }, trackingMode: .selectOne,
                                       target: self, action: #selector(sizeChanged(_:)))
         size.selectedSegment = Controller.sizes.firstIndex { $0.scale == menuBarScale } ?? 0
-        size.isEnabled = Flag.showInMenuBar.isOn
         sizeControl = size
+        syncMenuBarControls()
         let widthRow = NSStackView(views: [sizeTitle, size])
         widthRow.orientation = .horizontal
         widthRow.alignment = .centerY
         widthRow.spacing = 12
         widthRow.edgeInsets = NSEdgeInsets(top: 0, left: 21, bottom: 0, right: 0)
 
-        let stack = NSStackView(views: [login, note, menubar, scroll, widthRow, popups, recent, steer, lastfmStack, spotifyStack, hint, copyright])
+        let stack = NSStackView(views: [login, note, menubar, gifOnly, gifRow, gifSizeRow, gifCountRow, showTitle, scroll, widthRow, popups, recent, steer, lastfmStack, spotifyStack, hint, copyright])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
@@ -1423,12 +2081,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindo
         guard let tool = mediaControlURL else { print("bundled media-control not found"); return nil }
         let p = Process()
         p.executableURL = tool
-        p.arguments = ["get"]
+        p.arguments = ["get", "--no-artwork"]
         let pipe = Pipe()
         p.standardOutput = pipe
-        try? p.run()
+        do { try p.run() } catch { print("cannot read Now Playing:", error); return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
-        return (try? JSONSerialization.jsonObject(with: pipe.fileHandleForReading.readDataToEndOfFile())) as? [String: Any]
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 
     // Drives the real detection path with synthetic stream lines (JSON in -> list row out), so the whole
@@ -1585,6 +2244,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindo
         artworkView.show(nil)
         playPauseButton?.image = NSImage(systemSymbolName: "play.fill", accessibilityDescription: nil)
         render(card, name: "card-idle")
+        reloadMenuBarGif()
         buildWindow()
         if let content = window?.contentView { render(content, name: "settings") }
 
@@ -1593,7 +2253,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindo
         let scratch = "com.quan.song-notifier.menu-dump"
         let suite = UserDefaults(suiteName: scratch)!
         let flags = "showPopups=\(Flag.showPopups.isOn) showInMenuBar=\(Flag.showInMenuBar.isOn) "
-            + "recentList=\(Flag.recentList.isOn)\n"
+            + "menuBarGifOnly=\(Flag.menuBarGifOnly.isOn) recentList=\(Flag.recentList.isOn)\n"
         History.store = suite
         History.clear()
         statusMenu = makeStatusMenu()
@@ -1638,10 +2298,109 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindo
         syncLoginBox()
         if SMAppService.mainApp.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
     }
+    func syncMenuBarControls() {
+        let showBar = Flag.showInMenuBar.isOn
+        let showTitle = showBar && Flag.showMenuBarTitle.isOn
+        menubarBox?.state = showBar ? .on : .off
+        gifOnlyBox?.state = Flag.menuBarGifOnly.isOn ? .on : .off
+        gifOnlyBox?.isEnabled = showBar
+        menuBarTitleBox?.state = Flag.showMenuBarTitle.isOn ? .on : .off
+        menuBarTitleBox?.isEnabled = showBar
+        if let popup = gifPopup {
+            popup.removeAllItems()
+            if menuBarGifEntries.isEmpty {
+                popup.addItem(withTitle: "No GIF added")
+            } else {
+                for entry in menuBarGifEntries {
+                    popup.addItem(withTitle: entry.name)
+                    popup.lastItem?.representedObject = entry.id
+                }
+                if let sel = selectedMenuBarGif,
+                   let idx = menuBarGifEntries.firstIndex(of: sel) {
+                    popup.selectItem(at: idx)
+                }
+            }
+        }
+        let canEditGif = showBar && Flag.menuBarGifOnly.isOn
+        gifPopup?.isEnabled = canEditGif && !menuBarGifEntries.isEmpty
+        gifAddButton?.isEnabled = canEditGif
+        gifRemoveButton?.isEnabled = canEditGif && (selectedMenuBarGif?.isRemovable == true)
+        let gifSizeIdx = Controller.gifSizes.firstIndex { $0.scale == menuBarGifScale } ?? 0
+        gifSizeSlider?.isEnabled = canEditGif && !menuBarGifEntries.isEmpty
+        gifSizeSlider?.integerValue = gifSizeIdx
+        gifSizeValueLabel?.stringValue = Controller.gifSizes[gifSizeIdx].label
+        gifSizeValueLabel?.textColor = (canEditGif && !menuBarGifEntries.isEmpty) ? .secondaryLabelColor : .tertiaryLabelColor
+        gifCountSlider?.isEnabled = canEditGif && !menuBarGifEntries.isEmpty
+        gifCountSlider?.integerValue = menuBarGifCount
+        gifCountValueLabel?.stringValue = "\(menuBarGifCount)x"
+        gifCountValueLabel?.textColor = (canEditGif && !menuBarGifEntries.isEmpty) ? .secondaryLabelColor : .tertiaryLabelColor
+        scrollBox?.isEnabled = showTitle
+        sizeControl?.isEnabled = showTitle
+    }
+
     @objc func toggleMenuBar(_ s: NSButton) {
         Flag.showInMenuBar.set(s.state == .on)
-        sizeControl?.isEnabled = s.state == .on
+        syncMenuBarControls()
         refreshMenuBar()
+    }
+    @objc func toggleMenuBarGifOnly(_ s: NSButton) {
+        Flag.menuBarGifOnly.set(s.state == .on)
+        scrollOffset = 0
+        syncMenuBarControls()
+        refreshMenuBar()
+    }
+    @objc func toggleMenuBarTitle(_ s: NSButton) {
+        Flag.showMenuBarTitle.set(s.state == .on)
+        scrollOffset = 0
+        syncMenuBarControls()
+        refreshMenuBar()
+    }
+    @objc func gifSelectionChanged(_ popup: NSPopUpButton) {
+        guard let id = popup.selectedItem?.representedObject as? String else { return }
+        reloadMenuBarGif(selecting: id)
+    }
+    @objc func addMenuBarGif() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Menu Bar GIF or WebP"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.gif, .webP, .png]
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        let added = MenuBarGif.addFiles(panel.urls)
+        if let last = added.last {
+            Flag.showInMenuBar.set(true)
+            Flag.menuBarGifOnly.set(true)
+            reloadMenuBarGif(selecting: last.id)
+        } else {
+            let alert = NSAlert()
+            alert.messageText = "Couldn't Load Image"
+            alert.informativeText = "Please choose a valid GIF, animated WebP, or PNG file."
+            alert.alertStyle = .warning
+            alert.runModal()
+        }
+    }
+    @objc func removeMenuBarGif() {
+        guard let current = selectedMenuBarGif, current.isRemovable else { return }
+        MenuBarGif.remove(current)
+        MenuBarGif.setSelected(nil)
+        reloadMenuBarGif()
+    }
+    @objc func gifSizeChanged(_ s: NSSlider) {
+        let idx = max(0, min(Controller.gifSizes.count - 1, s.integerValue))
+        let preset = Controller.gifSizes[idx]
+        gifSizeValueLabel?.stringValue = preset.label
+        guard preset.scale != menuBarGifScale else { return }
+        UserDefaults.standard.set(preset.scale, forKey: "menuBarGifScale")
+        reloadMenuBarGif()
+    }
+    @objc func gifCountChanged(_ s: NSSlider) {
+        let count = max(1, min(Controller.gifCounts.last ?? 5, s.integerValue))
+        gifCountValueLabel?.stringValue = "\(count)x"
+        guard count != menuBarGifCount else { return }
+        UserDefaults.standard.set(count, forKey: "menuBarGifCount")
+        reloadMenuBarGif()
     }
     @objc func sizeChanged(_ c: NSSegmentedControl) {
         UserDefaults.standard.set(Controller.sizes[c.selectedSegment].scale, forKey: "menuBarScale")

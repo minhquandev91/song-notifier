@@ -1,5 +1,6 @@
 SongNotifier.app/
 .DS_Store
-# personal icon picture (third-party artwork, keep out of the repo)
+# personal icon picture & menu bar gif (third-party artwork, keep out of the repo)
 tools/icon-source.*
+tools/menubar.gif
 dist/

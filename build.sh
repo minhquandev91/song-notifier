@@ -31,6 +31,9 @@ mkdir -p $APP/Contents/Resources/media-control
 cp -R $MC_ROOT/bin $MC_ROOT/lib $MC_ROOT/Frameworks $APP/Contents/Resources/media-control/
 chmod -R u+w $APP/Contents/Resources/media-control
 cp THIRD_PARTY_NOTICES.md $APP/Contents/Resources/
+if [[ $RELEASE != 1 && -f tools/menubar.gif ]]; then
+  cp tools/menubar.gif $APP/Contents/Resources/menubar.gif
+fi
 
 # icon: use tools/icon-source.{jpg,png} if present (full-bleed crop + note badge),
 # otherwise the code-drawn icon. Then build the .icns.

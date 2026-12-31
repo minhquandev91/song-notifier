@@ -19,12 +19,18 @@ in **any browser** (Edge, Chrome, Safari… e.g. YouTube, YouTube Music, Spotify
 - Reads the system **Now Playing** info (the same data shown in Control Center) via
   [`media-control`](https://github.com/ungive/media-control), which is **bundled inside the app**: nothing else to install.
   Apple restricts direct access to this on macOS 15.4+; `media-control` works around it.
+- If macOS retains a paused browser sound (for example, Google Calendar), checks the running Spotify app
+  every 2 seconds and uses its active track instead. Playback controls then target Spotify directly.
+  macOS may ask once for permission to control Spotify. An actively playing system source keeps priority.
 - Waits ~1 s after a change so late-arriving artist/album metadata lands in the same popup,
   and notifies once per track title (pause/resume does not re-notify).
-- Shows the song rolling through the menu bar (♫ item). Click it for a now-playing card: the player's artwork on
-  the left (click it to jump to the player); title, artist and **⏮ ⏯ ⏭** icon buttons on the right (works for any
-  player), with a small soundwave that moves while music plays. Below it: a quick
-  **Show popups** switch, **Settings…** and **Quit**.
+- Shows the song rolling through the menu bar, and optionally custom animated **GIF / WebP / PNG** icons
+  (with automatic white-background removal, size scaling from `100%` to `+40%`, and `1x`–`5x` side-by-side clones,
+  displayed alone or alongside the rolling title). Click the menu bar item for a now-playing card: the player's
+  artwork on the left (click it to jump to the player); title, artist and **⏮ ⏯ ⏭** icon buttons on the right
+  (works for any player), with a small soundwave that moves while music plays. Below it: a quick
+  **Show popups** switch, **Recently Played**, **Recommendations** (Last.fm + Spotify), **YouTube categories**,
+  **Menu Bar GIF**, **Settings…** and **Quit**.
 - Click a popup to jump to the player: the app comes to the front, and in Edge/Chrome/Brave/Vivaldi/Safari
   the tab playing the song is selected (macOS asks once to allow controlling the browser).
 - Keeps a **Recently Played** list in the menu: the last 10 songs, each with how many times it played.
@@ -43,9 +49,11 @@ in **any browser** (Edge, Chrome, Safari… e.g. YouTube, YouTube Music, Spotify
 
 Open from the menu bar item (or by opening Song Notifier again if the item is hidden):
 **Launch at login** (a regular macOS login item, listed in System Settings → General → Login Items),
-**show the song in the menu bar**, **roll long titles**, the **menu bar size** (1x, 0.8x or 0.5x width),
-**show popups**
-(turn popups off to keep just the menu bar title), **keep a list of recently played songs**, and **steer away from repeated songs automatically**. Song Notifier records lifetime play counts for every detected track in its local history, while showing only the newest 10 entries in the menu. Steering uses that full history to detect any previously played track; it never deletes or changes YouTube history. When steering is enabled, it skips a previously played track with the next-track command. It only does this within the first 5 seconds after a repeated track starts, never mid-song, and waits 45 seconds between automatic steering actions.
+**show in the menu bar**, **show GIF in the menu bar** (pick/add/remove `.gif`, animated `.webp`, or `.png` files,
+plus **GIF size** `100%`–`+40%` and **GIF clones** `1x`–`5x` sliders), **show song title in the menu bar**,
+**roll long titles**, the **menu bar size** (1x, 0.8x or 0.5x width), **show popups**
+(turn popups off to keep just the menu bar item), **keep a list of recently played songs**,
+**steer away from repeated songs automatically**, and optional **Last.fm / Spotify API credentials** for recommendations. Song Notifier records lifetime play counts for every detected track in its local history, while showing only the newest 10 entries in the menu. Steering uses that full history to detect any previously played track; it never deletes or changes YouTube history. When steering is enabled, it skips a previously played track with the next-track command. It only does this within the first 5 seconds after a repeated track starts, never mid-song, and waits 45 seconds between automatic steering actions.
 
 ## Install
 
@@ -91,6 +99,12 @@ resulting menu. `--focus-test` checks the browser navigation (it activates a bro
 `--focus-test` follows what is playing now, `--focus-test "<title>"` a given song, `--focus-test --row N`
 row N of the real list, and `--focus-test --open-url` the stored-link branch — all through the same handler
 a click calls.
+
+Playback-source regression check:
+`~/Applications/SongNotifier.app/Contents/MacOS/song-notifier --source-test`
+checks paused Calendar versus Spotify, source changes, metadata isolation and control routing without
+changing playback or history. Add `--live` while Spotify is playing to verify actual metadata access from
+the installed app (may request Automation permission); it does not issue playback commands.
 
 ## Custom icon picture
 
