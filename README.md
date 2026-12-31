@@ -24,13 +24,16 @@ in **any browser** (Edge, Chrome, Safari… e.g. YouTube, YouTube Music, Spotify
   macOS may ask once for permission to control Spotify. An actively playing system source keeps priority.
 - Waits ~1 s after a change so late-arriving artist/album metadata lands in the same popup,
   and notifies once per track title (pause/resume does not re-notify).
-- Shows the song rolling through the menu bar, and optionally custom animated **GIF / WebP / PNG** icons
-  (with automatic white-background removal, size scaling from `100%` to `+40%`, and `1x`–`5x` side-by-side clones,
-  displayed alone or alongside the rolling title). Click the menu bar item for a now-playing card: the player's
-  artwork on the left (click it to jump to the player); title, artist and **⏮ ⏯ ⏭** icon buttons on the right
-  (works for any player), with a small soundwave that moves while music plays. Below it: a quick
-  **Show popups** switch, **Recently Played**, **Recommendations** (Last.fm + Spotify), **YouTube categories**,
-  **Menu Bar GIF**, **Settings…** and **Quit**.
+- Shows the song rolling through the menu bar, custom animated **GIF / WebP / PNG** icons, or **both side by side**
+  (with no `♫` prefix). Click the menu bar item for a now-playing card: the player's artwork on the left (click it
+  to jump to the player); title, artist, a **seek bar**, and **⏮ ⏯ ⏭** icon buttons on the right (works for any
+  player), with a small soundwave that moves while music plays. Below it: **Show popups**, **Recently Played**,
+  **Recommendations**, **YouTube categories**, **Menu Bar GIF**, **Settings…**, and **Quit**.
+- **Menu bar GIF / WebP animations:** add one or more `.gif`, animated `.webp`, or `.png` files via
+  **Settings → Add…** or **Menu Bar GIF → Add GIF / WebP…** (saved in
+  `~/Library/Application Support/SongNotifier/menubar-gifs/`). Solid white outer backgrounds are stripped
+  automatically while preserving white details inside the artwork, and sliders let you scale the animation from
+  **100% to +40%** and multiply it into **1x–5x** side-by-side clones.
 - Click a popup to jump to the player: the app comes to the front, and in Edge/Chrome/Brave/Vivaldi/Safari
   the tab playing the song is selected (macOS asks once to allow controlling the browser).
 - Keeps a **Recently Played** list in the menu: the last 10 songs, each with how many times it played.
@@ -38,6 +41,9 @@ in **any browser** (Edge, Chrome, Safari… e.g. YouTube, YouTube Music, Spotify
   back to that song — the tab is selected if it is still open, and if it is not, the stored link is opened in
   the same browser. **Clear Recently Played** empties the list; turn the whole thing off in Settings to keep
   nothing.
+- **Recommendations:** pulls similar-artist tracks from your **Last.fm** recent listening (cached for 10 minutes)
+  and, when Spotify API credentials are configured, resolves direct Spotify track URIs so clicking a song opens
+  directly in the Spotify app (or Spotify Web if Spotify isn't installed).
 - A **seek bar** on the menu card shows the elapsed and remaining time and moves while the song plays.
   Click or drag it to jump: the thumb follows your mouse, one seek is sent when you let go, and the thumb
   stays where you clicked until the player catches up.
@@ -48,12 +54,24 @@ in **any browser** (Edge, Chrome, Safari… e.g. YouTube, YouTube Music, Spotify
 ## Settings
 
 Open from the menu bar item (or by opening Song Notifier again if the item is hidden):
-**Launch at login** (a regular macOS login item, listed in System Settings → General → Login Items),
-**show in the menu bar**, **show GIF in the menu bar** (pick/add/remove `.gif`, animated `.webp`, or `.png` files,
-plus **GIF size** `100%`–`+40%` and **GIF clones** `1x`–`5x` sliders), **show song title in the menu bar**,
-**roll long titles**, the **menu bar size** (1x, 0.8x or 0.5x width), **show popups**
-(turn popups off to keep just the menu bar item), **keep a list of recently played songs**,
-**steer away from repeated songs automatically**, and optional **Last.fm / Spotify API credentials** for recommendations. Song Notifier records lifetime play counts for every detected track in its local history, while showing only the newest 10 entries in the menu. Steering uses that full history to detect any previously played track; it never deletes or changes YouTube history. When steering is enabled, it skips a previously played track with the next-track command. It only does this within the first 5 seconds after a repeated track starts, never mid-song, and waits 45 seconds between automatic steering actions.
+
+- **Launch at login:** regular macOS login item (listed in System Settings → General → Login Items).
+- **Menu bar display:**
+  - **Show in the menu bar:** master toggle for the menu bar item.
+  - **Show GIF in the menu bar:** pick from your added animations, **Add…** new `.gif` / `.webp` / `.png` files,
+    **Remove** custom ones, and adjust **GIF size** (`100%` to `+40%`) and **GIF clones** (`1x` to `5x`) with live
+    sliders (also accessible via **Menu Bar GIF → Size / Clones** in the dropdown).
+  - **Show song title in the menu bar:** show the current song title alone or alongside the GIF, with
+    **Roll long titles across the menu bar** and **Menu bar size** (`1x`, `0.8x`, or `0.5x` width).
+- **Notifications & history:**
+  - **Show a popup when the song changes:** turn popups off to keep just the menu bar item.
+  - **Keep a list of recently played songs:** shows/hides the Recently Played submenu.
+  - **Steer away from repeated songs automatically:** Song Notifier records lifetime play counts for every detected
+    track in its local history (while showing the newest 10 in the menu) and uses that history to skip previously
+    played tracks with `next-track`. It never modifies YouTube history, only acts within the first 5 seconds of a
+    track (never mid-song), and waits 45 seconds between automatic skips.
+- **API credentials (optional):** enter **Last.fm** (API Key + Username) and **Spotify** (Client ID + Client Secret)
+  credentials to power the **Recommendations** submenu.
 
 ## Install
 
@@ -106,18 +124,21 @@ checks paused Calendar versus Spotify, source changes, metadata isolation and co
 changing playback or history. Add `--live` while Spotify is playing to verify actual metadata access from
 the installed app (may request Automation permission); it does not issue playback commands.
 
-## Custom icon picture
+## Custom icon & default menu bar GIF
 
-Drop any square-ish picture at `tools/icon-source.jpg` (or `.png`) and run `./build.sh` —
-it is cropped to a full-bleed square with a ♫ badge (macOS applies the rounded mask). Without it, the code-drawn icon is used.
-The picture is git-ignored, so third-party artwork stays out of the repo.
+- **App icon:** drop any square-ish picture at `tools/icon-source.jpg` (or `.png`) and run `./build.sh` —
+  it is cropped to a full-bleed square with a ♫ badge (macOS applies the rounded mask). Without it, the code-drawn icon is used.
+- **Default menu bar GIF:** drop a GIF at `tools/menubar.gif` before running `./build.sh` to bundle it as
+  **Default GIF** in local builds (or add `.gif` / `.webp` / `.png` animations anytime inside the app).
 
-`./package.sh` builds a shareable `dist/SongNotifier-<version>.zip` (always with the code-drawn icon, never your custom picture).
+Both personal files are git-ignored, so third-party artwork stays out of the repo.
+`./package.sh` builds a shareable `dist/SongNotifier-<version>.zip` (always with the code-drawn icon and no personal artwork).
 
 ## Manage
 
 Quit from the menu bar item. Uninstall: untick **Launch at login**, quit, then delete
-`~/Applications/SongNotifier.app` and this folder.
+`~/Applications/SongNotifier.app`, `~/Library/Application Support/SongNotifier` (if you added custom GIFs),
+and this folder.
 
 ## Files
 
